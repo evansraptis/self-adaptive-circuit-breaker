@@ -4,4 +4,4 @@ gymnasium==0.29.1
 torch==2.2.2
 tensorboard==2.16.2
 matplotlib==3.8.4
-requests==2.32.3
+requests==2.33.0
