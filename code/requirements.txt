@@ -1,0 +1,8 @@
+locust==2.31.5
+numpy
+stable-baselines3
+gymnasium
+torch
+tensorboard
+matplotlib
+requests

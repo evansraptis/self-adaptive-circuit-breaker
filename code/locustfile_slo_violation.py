@@ -1,10 +1,12 @@
-"""Moderate overload profile aimed at ~60% failure rate.
+"""Breaker-less Locust profile engineered to heavily overload the service.
 
-This variant reduces pressure compared to `locustfile_slo_violation.py`
-but still overwhelms the service enough to hover around a 60% failure rate.
+Intended usage:
+  locust -f locustfile_slo_violation.py
 
-Run headless example:
-  locust -f locustfile_slo_violation_moderate.py --headless -t 15m
+This profile ramps quickly into a sustained overload plateau, then injects
+periodic surges that push the service far beyond its comfort zone. With the
+circuit breaker disabled, the backend queues balloon, driving high tail
+latencies and error rates.
 """
 
 from __future__ import annotations
@@ -20,22 +22,22 @@ from locust import HttpUser, LoadTestShape, constant_pacing, events, stats, tag,
 # -----------------------------
 # Configurable parameters
 # -----------------------------
-DEFAULT_HOST = "http://172.22.73.105:31609"
-REQUESTS_PER_USER_PER_SECOND = 2.2
+DEFAULT_HOST = "http://134.169.115.104:31822"
+REQUESTS_PER_USER_PER_SECOND = 2.5
 REQUEST_TIMEOUT_SECONDS = 0.4          # set to 0 to let requests block
-LATENCY_FAILURE_THRESHOLD = 0.0        # disabled; no SLO-based counting
+LATENCY_FAILURE_THRESHOLD = 0.0        # disabled; no latency-based success marking
 BATCH_REQUESTS_PER_TASK = 1
 
-# Load shape plateaus/durations (trimmed versus the heavy SLO profile)
-BASELINE_USERS = 130
-OVERLOAD_USERS = 230
-SURGE_USERS = 270
+# Load shape plateaus/durations
+BASELINE_USERS = 140
+OVERLOAD_USERS = 260
+SURGE_USERS = 320
 
-WARMUP_SECONDS = 45
+WARMUP_SECONDS = 60
 BASELINE_SECONDS = 90
-OVERLOAD_SECONDS = 120
-SURGE_SECONDS = 40
-RECOVERY_SECONDS = 60
+OVERLOAD_SECONDS = 150
+SURGE_SECONDS = 45
+RECOVERY_SECONDS = 75
 
 RAMP_SECONDS = 10
 SURGE_RAMP_SECONDS = 6
@@ -109,11 +111,11 @@ class ProductPageUser(HttpUser):
                 if resp.status_code != 200:
                     resp.failure(f"Unexpected status {resp.status_code}")
                     continue
-                # No SLO-based overrides: failures only come from non-2xx/timeout.
+                # No SLO-based overrides; failures only from non-2xx/timeout.
 
 
-class SLOViolationModerateShape(LoadTestShape):
-    """Repeating shape tuned to yield ~60% failure."""
+class SLOViolationShape(LoadTestShape):
+    """Repeating shape that spends most of its time in SLO-violating load."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -150,7 +152,8 @@ class SLOViolationModerateShape(LoadTestShape):
             elapsed = end
             current_users = target_users
 
+        # Fallback: hold at overload if floating point issues occur
         return OVERLOAD_USERS, self._spawn_rate(OVERLOAD_USERS, OVERLOAD_USERS, RAMP_SECONDS)
 
 
-shape = SLOViolationModerateShape()
+shape = SLOViolationShape()

@@ -11,7 +11,7 @@ Data sources
 
 from __future__ import annotations
 
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 
 import math
 import requests
@@ -25,7 +25,7 @@ from scripts.get_destinationrule_settings import get_destinationrule_settings
 # --------------------
 
 # Prometheus HTTP API endpoint (v1/query)
-PROMETHEUS_URL = "http://172.22.73.105:30858/api/v1/query"
+PROMETHEUS_URL = "http://134.169.115.104:30306/api/v1/query"
 
 # PromQL queries we care about. Keep names short and stable for consumers.
 METRIC_QUERIES: Dict[str, str] = {
@@ -110,30 +110,33 @@ def _query_prometheus(query: str) -> float:
         return 0.0
 
 
-def get_current_state() -> Dict[str, Any]:
-    """Build and return the current state for the RL agent.
-
-    - Pulls key circuit-breaking settings from the DestinationRule.
-    - Queries Prometheus for runtime metrics and reduces them to the compact
-      derived features expected by the agent.
-    """
-    state: Dict[str, Any] = {}
-
-    # 1) Configuration from DestinationRule (robust to missing keys)
-    dr = get_destinationrule_settings()
-    state["maxConnections"] = _safe_get(dr, ["connectionPool", "tcp", "maxConnections"], 0)
-    state["http1MaxPendingRequests"] = _safe_get(
-        dr, ["connectionPool", "http", "http1MaxPendingRequests"], 0
-    )
-    state["maxRequestsPerConnection"] = _safe_get(
-        dr, ["connectionPool", "http", "maxRequestsPerConnection"], 0
-    )
-
-    # 2) Runtime metrics from Prometheus
+def get_raw_metrics() -> Dict[str, float]:
+    """Query Prometheus and return the raw metrics used by the state builder."""
     metrics: Dict[str, float] = {}
     for name, query in METRIC_QUERIES.items():
         metrics[name] = _query_prometheus(query)
+    return metrics
 
+
+def build_state_from_metrics(
+    destinationrule_settings: Dict[str, Any],
+    metrics: Dict[str, float],
+) -> Dict[str, Any]:
+    """Reduce DestinationRule settings and raw Prometheus metrics to agent state."""
+    state: Dict[str, Any] = {}
+
+    # 1) Configuration from DestinationRule (robust to missing keys)
+    state["maxConnections"] = _safe_get(
+        destinationrule_settings, ["connectionPool", "tcp", "maxConnections"], 0
+    )
+    state["http1MaxPendingRequests"] = _safe_get(
+        destinationrule_settings, ["connectionPool", "http", "http1MaxPendingRequests"], 0
+    )
+    state["maxRequestsPerConnection"] = _safe_get(
+        destinationrule_settings, ["connectionPool", "http", "maxRequestsPerConnection"], 0
+    )
+
+    # 2) Runtime metrics from Prometheus
     success = float(metrics.get("success_percent", 0.0))
     p95 = float(metrics.get("success_p95_latency", 0.0))
     rps = float(metrics.get("rps", 0.0))
@@ -184,6 +187,29 @@ def get_current_state() -> Dict[str, Any]:
             "traffic_level": traffic_level,
         }
     )
+    return state
+
+
+def get_state_and_raw_metrics() -> Tuple[Dict[str, Any], Dict[str, float]]:
+    """Return the compact agent state plus the raw Prometheus sample.
+
+    The state keys remain unchanged for DQN compatibility. Raw metrics are kept
+    out-of-band so logs and plots can show reviewer-facing values such as
+    success percentage and p95 latency without changing the observation vector.
+    """
+    dr = get_destinationrule_settings()
+    metrics = get_raw_metrics()
+    return build_state_from_metrics(dr, metrics), metrics
+
+
+def get_current_state() -> Dict[str, Any]:
+    """Build and return the current state for the RL agent.
+
+    - Pulls key circuit-breaking settings from the DestinationRule.
+    - Queries Prometheus for runtime metrics and reduces them to the compact
+      derived features expected by the agent.
+    """
+    state, _metrics = get_state_and_raw_metrics()
 
     # For ad-hoc runs, print for quick inspection
     print("Current state:", state)

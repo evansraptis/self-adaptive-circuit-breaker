@@ -9,8 +9,10 @@ reached (or indefinitely if unspecified).
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -69,6 +71,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional explicit JSONL log path for the environment (default: logs/rl_env-<ts>.jsonl).",
     )
+    parser.add_argument(
+        "--summary-path",
+        type=str,
+        default=None,
+        help="Optional JSON summary path for timing/overhead (default: logs/dqn_policy_summary-<ts>.json).",
+    )
     return parser.parse_args()
 
 
@@ -85,8 +93,16 @@ def _ensure_parent(path: str) -> None:
         os.makedirs(directory, exist_ok=True)
 
 
+def _write_summary(path: str, payload: dict) -> None:
+    _ensure_parent(path)
+    with open(path, "w", encoding="utf-8") as fp:
+        json.dump(payload, fp, indent=2)
+
+
 def main() -> None:
     args = parse_args()
+    started_at = datetime.now(timezone.utc)
+    started_perf = time.perf_counter()
 
     if args.n_actions != DEFAULT_N_ACTIONS:
         raise ValueError(
@@ -95,6 +111,12 @@ def main() -> None:
 
     log_path = _resolve_log_path(args.log_path)
     _ensure_parent(log_path)
+    summary_path = args.summary_path
+    if summary_path is None:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        summary_path = os.path.join("logs", f"dqn_policy_summary-{ts}.json")
+    args.log_path = log_path
+    args.summary_path = summary_path
 
     env = IstioEnv(
         n_actions=args.n_actions,
@@ -121,9 +143,13 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sigint)
 
     episode_idx = 0
+    total_steps = 0
+    total_reward = 0.0
+    completed = False
     try:
         while not stop_requested:
             if args.max_episodes is not None and episode_idx >= args.max_episodes:
+                completed = True
                 break
 
             obs, info = env.reset()
@@ -136,7 +162,9 @@ def main() -> None:
                 action, _ = model.predict(obs, deterministic=args.deterministic)
                 obs, reward, done, truncated, info = env.step(action)
                 episode_reward += float(reward)
+                total_reward += float(reward)
                 episode_steps += 1
+                total_steps += 1
 
             episode_idx += 1
             print(
@@ -145,6 +173,28 @@ def main() -> None:
             )
     finally:
         env.close()
+        finished_at = datetime.now(timezone.utc)
+        summary = {
+            "event": "dqn_policy_summary",
+            "started_at": started_at.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "finished_at": finished_at.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "wall_time_seconds": time.perf_counter() - started_perf,
+            "completed": completed,
+            "stop_requested": stop_requested,
+            "episodes": episode_idx,
+            "steps": total_steps,
+            "total_reward": total_reward,
+            "model_path": args.model_path,
+            "deterministic": args.deterministic,
+            "settle_seconds": args.settle_seconds,
+            "max_steps": args.max_steps,
+            "max_episodes": args.max_episodes,
+            "dry_run": args.dry_run,
+            "env_log_path": log_path,
+            "summary_path": summary_path,
+            "args": vars(args),
+        }
+        _write_summary(summary_path, summary)
 
 
 if __name__ == "__main__":

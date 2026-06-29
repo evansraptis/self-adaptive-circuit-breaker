@@ -1,7 +1,7 @@
 """Train a DQN agent on the IstioEnv using Stable-Baselines3.
 
 Usage (after installing requirements):
-  python train_dqn.py --total-timesteps 200000
+  python train_dqn.py --total-timesteps 200000 --n-actions 9
 
 Customize the `action_mapper` and `reward_fn` below to match your use case.
 """
@@ -9,14 +9,12 @@ Customize the `action_mapper` and `reward_fn` below to match your use case.
 from __future__ import annotations
 
 import argparse
+import json
+import time
 from typing import Any, Dict, Tuple
 import os
 from datetime import datetime, timezone
 
-from stable_baselines3 import DQN
-from stable_baselines3.common.monitor import Monitor
-
-from scripts.istio_env import IstioEnv
 from scripts.get_current_state import get_current_state
 from scripts.calculate_reward import calculate_reward
 
@@ -70,8 +68,8 @@ def _clamp(name: str, val: int) -> int:
     return max(lo, min(int(val), hi))
 
 
-def action_mapper(a: int) -> Dict[str, Any]:
-    """Map a discrete action index to concrete DestinationRule settings.
+def action_settings_from_state(a: int, state: Dict[str, Any]) -> Dict[str, Any]:
+    """Map a discrete action index and explicit state to DestinationRule settings.
 
     Index 0 remains the dedicated no-op. Other actions scale one or more knobs
     using the factors declared in ACTION_CONFIGS. This keeps the space small yet
@@ -85,8 +83,6 @@ def action_mapper(a: int) -> Dict[str, Any]:
     if not factors:
         return {}
 
-    # Read current values from state
-    state = get_current_state()
     max_conns = _clamp("maxConnections", int(round(float(state.get("maxConnections", 10)))))
     http1_pending = _clamp("http1MaxPendingRequests", int(round(float(state.get("http1MaxPendingRequests", 10)))))
     max_per_conn = _clamp("maxRequestsPerConnection", int(round(float(state.get("maxRequestsPerConnection", 1)))))
@@ -118,6 +114,17 @@ def action_mapper(a: int) -> Dict[str, Any]:
     return settings
 
 
+def action_mapper(a: int) -> Dict[str, Any]:
+    """Map a discrete action index to concrete DestinationRule settings.
+
+    This wrapper reads the current live state before delegating to
+    action_settings_from_state(). Keeping the pure state-based helper separate
+    lets heuristic baselines and tests reuse the exact same action definitions
+    without issuing an extra Prometheus/kubectl read.
+    """
+    return action_settings_from_state(a, get_current_state())
+
+
 def reward_fn(state: Dict[str, Any], action: int) -> float:
     """Compute reward using calculate_reward(state, action).
 
@@ -147,11 +154,44 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--verbose", type=int, default=1)
     ap.add_argument("--dry-run", action="store_true", help="Do not apply DR changes; simulate only")
     ap.add_argument("--log-path", type=str, default=None, help="Path to JSONL env log file (default: logs/rl_env-<ts>.jsonl)")
+    ap.add_argument(
+        "--summary-path",
+        type=str,
+        default=None,
+        help="Path to write run timing/overhead summary JSON (default: logs/dqn_train_summary-<ts>.json)",
+    )
     return ap.parse_args()
 
 
+def _timestamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _model_file(path: str) -> str:
+    return path if path.endswith(".zip") else f"{path}.zip"
+
+
+def _ensure_parent(path: str) -> None:
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+
+
+def _write_summary(path: str, payload: Dict[str, Any]) -> None:
+    _ensure_parent(path)
+    with open(path, "w", encoding="utf-8") as fp:
+        json.dump(payload, fp, indent=2)
+
+
 def main() -> None:
+    from stable_baselines3 import DQN
+    from stable_baselines3.common.monitor import Monitor
+
+    from scripts.istio_env import IstioEnv
+
     args = parse_args()
+    run_started_at = datetime.now(timezone.utc)
+    run_started_perf = time.perf_counter()
 
     if args.n_actions != DEFAULT_N_ACTIONS:
         raise ValueError(
@@ -160,8 +200,11 @@ def main() -> None:
 
     # Resolve env log path
     if args.log_path is None:
-        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        ts = _timestamp()
         args.log_path = os.path.join("logs", f"rl_env-{ts}.jsonl")
+    if args.summary_path is None:
+        ts = _timestamp()
+        args.summary_path = os.path.join("logs", f"dqn_train_summary-{ts}.json")
 
     env = IstioEnv(
         n_actions=args.n_actions,
@@ -199,9 +242,34 @@ def main() -> None:
     if args.log_path:
         os.makedirs(os.path.dirname(args.log_path), exist_ok=True)
 
-    model.learn(total_timesteps=args.total_timesteps, log_interval=10)
-    model.save(args.save_path)
-    env.close()
+    completed = False
+    try:
+        model.learn(total_timesteps=args.total_timesteps, log_interval=10)
+        model.save(args.save_path)
+        completed = True
+    finally:
+        env.close()
+        run_finished_at = datetime.now(timezone.utc)
+        wall_time_seconds = time.perf_counter() - run_started_perf
+        summary = {
+            "event": "train_dqn_summary",
+            "started_at": run_started_at.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "finished_at": run_finished_at.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "wall_time_seconds": wall_time_seconds,
+            "completed": completed,
+            "total_timesteps_requested": args.total_timesteps,
+            "settle_seconds": args.settle_seconds,
+            "max_steps": args.max_steps,
+            "n_actions": args.n_actions,
+            "dry_run": args.dry_run,
+            "save_path": args.save_path,
+            "model_file": _model_file(args.save_path),
+            "tensorboard_log": args.tensorboard_log,
+            "env_log_path": args.log_path,
+            "summary_path": args.summary_path,
+            "args": vars(args),
+        }
+        _write_summary(args.summary_path, summary)
 
 
 if __name__ == "__main__":

@@ -49,20 +49,20 @@ CONSIDER_TCP_KEEPALIVE: "set[str]" = {
 }
 
 CONSIDER_OUTLIER_DETECTION: "set[str]" = {
-    #"consecutiveGatewayErrors",
-    #"interval",
-    #"baseEjectionTime",
-    #"maxEjectionPercent",
-    # "consecutive5xxErrors",
-    # "consecutiveLocalOriginFailures",
-    # "minHealthPercent",
+    "baseEjectionTime",
+    "consecutive5xxErrors",
+    "consecutiveGatewayErrors",
+    "consecutiveLocalOriginFailures",
+    "interval",
+    "maxEjectionPercent",
+    "minHealthPercent",
     # "successRateMinHosts",
     # "successRateRequestVolume",
     # "successRateStdevFactor",
     # "failurePercentageThreshold",
     # "failurePercentageMinimumHosts",
     # "failurePercentageRequestVolume",
-    # "splitExternalLocalOriginErrors",
+    "splitExternalLocalOriginErrors",
 }
 
 

@@ -22,31 +22,16 @@ import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
 
-from scripts.get_current_state import get_current_state
+from scripts.get_current_state import get_state_and_raw_metrics
 from scripts.set_destinationrule_settings import set_destinationrule_settings
+from scripts.env_config import DEFAULT_FEATURE_BOUNDS
 
 
 # --------------------------------------
 # Default normalization bounds per field
 # --------------------------------------
-# Values will be clamped into [min, max] and mapped linearly to [0, 1].
-# These are conservative, adjustable defaults; pass custom bounds to IstioEnv
-# if your deployment uses different scales.
-DEFAULT_FEATURE_BOUNDS: Dict[str, Tuple[float, float]] = {
-    # Circuit breaker knobs
-    "maxConnections": (1.0, 20000.0),
-    "http1MaxPendingRequests": (0.0, 20000.0),
-    "maxRequestsPerConnection": (1.0, 64.0),
-    # Compact health and pressure signals
-    "success_slack": (-1.0, 1.0),               # negative => breaching success SLO
-    "latency_slack": (-1.0, 1.0),               # negative => breaching latency SLO
-    "error_share": (0.0, 1.0),                  # fraction of traffic returning 5xx
-    "overflow_share": (0.0, 1.0),               # fraction rejected by breaker
-    "cpu_utilization": (0.0, 1.0),              # backend CPU saturation
-    "rps_trend": (-1.0, 1.0),                   # recent fractional change in load
-    "rps": (0.0, 5000.0),                       # total request rate (still needed for guards)
-    "traffic_level": (0.0, 1.0),                # normalised traffic level
-}
+# DEFAULT_FEATURE_BOUNDS lives in scripts.env_config so config export can read
+# it without importing Gymnasium/NumPy runtime dependencies.
 
 
 class IstioEnv(gym.Env):
@@ -110,7 +95,9 @@ class IstioEnv(gym.Env):
         self._log_path = log_path
         self._log_fp = None
         if self._log_path:
-            os.makedirs(os.path.dirname(self._log_path), exist_ok=True)
+            log_dir = os.path.dirname(self._log_path)
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
             # line-buffered for near-real-time writes
             self._log_fp = open(self._log_path, "a", buffering=1)
             self._log({
@@ -128,7 +115,8 @@ class IstioEnv(gym.Env):
             })
 
         # Bootstrap observation structure from a real state snapshot
-        obs0 = get_current_state()
+        obs0, raw0 = get_state_and_raw_metrics()
+        self._last_raw_metrics: Dict[str, float] = raw0
         self._keys: List[str] = list(obs0.keys())
         self._t = 0
 
@@ -207,15 +195,28 @@ class IstioEnv(gym.Env):
         super().reset(seed=seed)
         self._t = 0
         # Let the system settle and collect a fresh observation
+        reset_started = time.perf_counter()
+        settle_started = time.perf_counter()
         if self.settle_seconds > 0:
             time.sleep(self.settle_seconds)
-        state = get_current_state()
+        settle_seconds_actual = time.perf_counter() - settle_started
+        state_query_started = time.perf_counter()
+        state, raw_metrics = get_state_and_raw_metrics()
+        state_query_seconds = time.perf_counter() - state_query_started
         self._last_state = state
+        self._last_raw_metrics = raw_metrics
         self._log({
             "event": "reset",
             "t": self._t,
             "state": state,
+            "raw_metrics": raw_metrics,
             "obs": self._vec(state).tolist(),
+            "timing_seconds": {
+                "settle_requested": self.settle_seconds,
+                "settle_actual": settle_seconds_actual,
+                "state_query": state_query_seconds,
+                "total": time.perf_counter() - reset_started,
+            },
         })
         return self._vec(state), {}
 
@@ -224,6 +225,8 @@ class IstioEnv(gym.Env):
         effective_action = requested_action
         freeze_reason = None
         prev_state = self._last_state
+        prev_raw_metrics = self._last_raw_metrics
+        step_started = time.perf_counter()
 
         if self._is_low_traffic() and requested_action != 0:
             effective_action = 0
@@ -234,13 +237,21 @@ class IstioEnv(gym.Env):
             freeze_reason = "in_slo"
 
         # Apply action (possibly overridden) and wait for metrics
+        action_started = time.perf_counter()
         applied_settings = self._apply_action(effective_action)
+        action_apply_seconds = time.perf_counter() - action_started
+        settle_started = time.perf_counter()
         if self.settle_seconds > 0:
             time.sleep(self.settle_seconds)
+        settle_seconds_actual = time.perf_counter() - settle_started
 
         # Observe new state and compute reward
-        state = get_current_state()
+        state_query_started = time.perf_counter()
+        state, raw_metrics = get_state_and_raw_metrics()
+        state_query_seconds = time.perf_counter() - state_query_started
+        reward_started = time.perf_counter()
         reward = float(self.reward_fn(state, int(effective_action)))
+        reward_seconds = time.perf_counter() - reward_started
         self._t += 1
 
         # Update trackers for freeze logic
@@ -254,6 +265,7 @@ class IstioEnv(gym.Env):
             "freeze_reason": freeze_reason,
         }
         self._last_state = state
+        self._last_raw_metrics = raw_metrics
         # Log full step record
         self._log({
             "event": "step",
@@ -263,11 +275,21 @@ class IstioEnv(gym.Env):
             "freeze_reason": freeze_reason,
             "applied_settings": applied_settings,
             "prev_state": prev_state,
+            "prev_raw_metrics": prev_raw_metrics,
             "state": state,
+            "raw_metrics": raw_metrics,
             "obs": self._vec(state).tolist(),
             "reward": reward,
             "terminated": terminated,
             "truncated": truncated,
+            "timing_seconds": {
+                "action_apply": action_apply_seconds,
+                "settle_requested": self.settle_seconds,
+                "settle_actual": settle_seconds_actual,
+                "state_query": state_query_seconds,
+                "reward": reward_seconds,
+                "total": time.perf_counter() - step_started,
+            },
         })
         return self._vec(state), reward, terminated, truncated, info
 
